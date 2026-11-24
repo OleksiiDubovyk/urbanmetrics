@@ -857,3 +857,774 @@ var nighttimeVis = {min: 0.0, max: 60.0};
 Map.addLayer(img, nighttimeVis, 'Nighttime');
 ```
 
+# MCD12Q1.061 
+Obtain via Earthdata using HPC
+```{js eval=F}
+import argparse
+from pathlib import Path
+import earthaccess
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--year", type=int, required=True)
+args = parser.parse_args()
+
+BASE = Path("/RC/group/RC_Walters_Avian/urbanmetrics")
+year = args.year
+
+out = BASE / "data/modis" / str(year)
+out.mkdir(parents=True, exist_ok=True)
+
+earthaccess.login(strategy="netrc")
+
+results = earthaccess.search_data(
+    short_name="MCD12Q1",
+    version="061",
+    temporal=(f"{year}-01-01", f"{year}-12-31"),
+    bounding_box=(-84.0, 36.0, -75.0, 40.0)
+)
+
+print(f"Found {len(results)} MODIS tiles")
+
+if not results:
+    raise RuntimeError("No MODIS tiles found")
+
+files = earthaccess.download(results, str(out))
+
+print(f"Downloaded {len(files)} files")
+print(f"Output directory: {out}")
+```
+
+```{js eval=F}
+from pathlib import Path
+from osgeo import gdal
+
+gdal.UseExceptions()
+
+BASE = Path("/RC/group/RC_Walters_Avian/urbanmetrics")
+folder = BASE / "data/modis/2019"
+
+tiles = []
+
+for hdf in sorted(folder.glob("*.hdf")):
+    ds = gdal.Open(str(hdf))
+
+    layer = next(
+        s[0] for s in ds.GetSubDatasets()
+        if s[0].endswith(":LC_Type2")
+    )
+
+    tif = str(folder / f"{hdf.stem}_UMD.tif")
+
+    gdal.Translate(tif, layer, noData=255)
+    tiles.append(tif)
+
+    print(f"Extracted: {hdf.name}")
+
+if not tiles:
+    raise RuntimeError("No HDF files found")
+
+vrt = gdal.BuildVRT(str(folder / "UMD.vrt"), tiles)
+
+gdal.Translate(
+    str(folder / "UMD_2019.tif"),
+    vrt,
+    creationOptions=["COMPRESS=LZW", "TILED=YES"]
+)
+
+print("UMD 2019 mosaic completed")
+```
+
+## MODIS - calculate edge lengths
+```{js eval=F}
+#!/usr/bin/env Rscript
+
+# ============================================================
+# MODIS MCD12Q1 V6.1 - UMD 2019 EDGE LENGTH
+# Four-neighbor boundaries; native MODIS grid
+# ============================================================
+
+BASE <- "/RC/group/RC_Walters_Avian/urbanmetrics"
+
+.libPaths(c(file.path(BASE, "R_library/4.4"), .libPaths()))
+
+suppressPackageStartupMessages({
+  library(sf)
+  library(terra)
+})
+
+# ---- 1. Input and output paths -----------------------------
+
+buffer_file <- file.path(BASE, "data/gis/sampleID_buffers.gpkg")
+raster_file <- file.path(BASE, "data/modis/2019/UMD_2019.tif")
+
+out_dir <- file.path(BASE, "results")
+dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+
+output_csv <- file.path(out_dir, "modis_umd_2019_edge_metrics.csv")
+output_gpkg <- file.path(out_dir, "modis_umd_2019_edge_buffers.gpkg")
+
+# ---- 2. Read input data ------------------------------------
+
+cat("\n=== Reading input data ===\n")
+
+buf <- sf::st_read(
+  buffer_file,
+  layer = "sampleid_buffers",
+  fid_column_name = "source_fid",
+  quiet = TRUE
+)
+
+modis <- terra::rast(raster_file)
+
+stopifnot(
+  nrow(buf) == 2000,
+  terra::nlyr(modis) == 1,
+  all(c("source_fid", "id", "sampleID") %in% names(buf)),
+  !anyNA(buf$source_fid),
+  !anyDuplicated(buf$source_fid),
+  !is.na(sf::st_crs(buf)),
+  !any(sf::st_is_empty(buf)),
+  all(sf::st_is_valid(buf))
+)
+
+raster_crs <- sf::st_crs(terra::crs(modis))
+
+stopifnot(
+  !is.na(raster_crs),
+  !isTRUE(sf::st_is_longlat(raster_crs)),
+  tolower(raster_crs$units_gdal) %in%
+    c("metre", "meter", "metres", "meters")
+)
+
+xres <- terra::res(modis)[1]
+yres <- terra::res(modis)[2]
+
+cat("Number of buffers:", nrow(buf), "\n")
+cat("Raster resolution:", xres, "x", yres, "m\n")
+
+# Preserve original buffer geometries for output.
+# Transform a separate copy to MODIS Sinusoidal CRS.
+
+buf_modis <- sf::st_transform(buf, raster_crs)
+
+# ---- 3. UMD land-cover definitions -------------------------
+
+forest_classes <- c(1, 2, 3, 4, 5)
+developed_classes <- 13
+valid_classes <- 0:15
+
+metric_names <- c(
+  "edge_total_m",
+  "edge_forest_m",
+  "edge_developed_m",
+  "edge_forest_developed_m",
+  "edge_grid_valid_cells"
+)
+
+# ---- 4. Calculate four-neighbor edge lengths ---------------
+
+calculate_edge_metrics <- function(r, xres, yres) {
+
+  m <- as.matrix(r, wide = TRUE)
+
+  valid <- matrix(
+    m %in% valid_classes,
+    nrow = nrow(m),
+    ncol = ncol(m)
+  )
+
+  n_valid <- sum(valid)
+
+  result <- setNames(
+    rep(NA_real_, length(metric_names)),
+    metric_names
+  )
+
+  result["edge_grid_valid_cells"] <- n_valid
+
+  if (n_valid == 0) return(result)
+
+  forest <- matrix(
+    m %in% forest_classes,
+    nrow = nrow(m),
+    ncol = ncol(m)
+  )
+
+  developed <- matrix(
+    m %in% developed_classes,
+    nrow = nrow(m),
+    ncol = ncol(m)
+  )
+
+  counts <- c(
+    total = 0,
+    forest = 0,
+    developed = 0,
+    forest_developed = 0
+  )
+
+  accumulate <- function(a, b, va, vb,
+                         fa, fb, da, db, length_m) {
+
+    pair_ok <- va & vb
+
+    c(
+      total = sum(pair_ok & (a != b),
+                  na.rm = TRUE) * length_m,
+
+      forest = sum(pair_ok & (fa != fb),
+                   na.rm = TRUE) * length_m,
+
+      developed = sum(pair_ok & (da != db),
+                      na.rm = TRUE) * length_m,
+
+      forest_developed = sum(
+        pair_ok & ((fa & db) | (da & fb)),
+        na.rm = TRUE
+      ) * length_m
+    )
+  }
+
+  nr <- nrow(m)
+  nc <- ncol(m)
+
+  # Vertical shared boundaries
+  if (nc >= 2) {
+
+    i <- seq_len(nc - 1)
+    j <- i + 1
+
+    counts <- counts + accumulate(
+      m[, i, drop = FALSE],
+      m[, j, drop = FALSE],
+      valid[, i, drop = FALSE],
+      valid[, j, drop = FALSE],
+      forest[, i, drop = FALSE],
+      forest[, j, drop = FALSE],
+      developed[, i, drop = FALSE],
+      developed[, j, drop = FALSE],
+      yres
+    )
+  }
+
+  # Horizontal shared boundaries
+  if (nr >= 2) {
+
+    i <- seq_len(nr - 1)
+    j <- i + 1
+
+    counts <- counts + accumulate(
+      m[i, , drop = FALSE],
+      m[j, , drop = FALSE],
+      valid[i, , drop = FALSE],
+      valid[j, , drop = FALSE],
+      forest[i, , drop = FALSE],
+      forest[j, , drop = FALSE],
+      developed[i, , drop = FALSE],
+      developed[j, , drop = FALSE],
+      xres
+    )
+  }
+
+  result[c(
+    "edge_total_m",
+    "edge_forest_m",
+    "edge_developed_m",
+    "edge_forest_developed_m"
+  )] <- unname(counts)
+
+  result
+}
+
+# ---- 5. Process all 2,000 buffers --------------------------
+
+cat("\n=== Calculating MODIS edge lengths ===\n")
+
+edge_matrix <- matrix(
+  NA_real_,
+  nrow = nrow(buf_modis),
+  ncol = length(metric_names),
+  dimnames = list(NULL, metric_names)
+)
+
+for (i in seq_len(nrow(buf_modis))) {
+
+  polygon <- terra::vect(buf_modis[i, ])
+
+  cropped <- tryCatch(
+    terra::crop(
+      modis,
+      polygon,
+      snap = "out",
+      mask = TRUE,
+      touches = FALSE
+    ),
+    error = function(e) {
+      warning(sprintf(
+        "FID %s: %s",
+        buf$source_fid[i],
+        conditionMessage(e)
+      ))
+      NULL
+    }
+  )
+
+  if (is.null(cropped)) {
+
+    metrics <- setNames(
+      rep(NA_real_, length(metric_names)),
+      metric_names
+    )
+
+    metrics["edge_grid_valid_cells"] <- 0
+
+  } else {
+
+    metrics <- calculate_edge_metrics(
+      cropped, xres, yres
+    )
+  }
+
+  edge_matrix[i, ] <- metrics[metric_names]
+
+  if (i %% 50 == 0 || i == nrow(buf_modis)) {
+    cat("Processed", i, "of", nrow(buf_modis), "buffers\n")
+    flush.console()
+  }
+}
+
+edge_df <- as.data.frame(edge_matrix)
+
+# ---- 6. Assemble results -----------------------------------
+
+ids <- sf::st_drop_geometry(buf)[,
+  c("source_fid", "id", "sampleID"),
+  drop = FALSE
+]
+
+names(ids)[names(ids) == "source_fid"] <- "fid"
+
+all_results <- cbind(ids, edge_df)
+
+all_results$edge_no_data <- is.na(
+  all_results$edge_total_m
+)
+
+stopifnot(
+  nrow(all_results) == 2000,
+  !anyDuplicated(all_results$fid),
+  identical(
+    as.character(all_results$fid),
+    as.character(buf$source_fid)
+  )
+)
+
+# ---- 7. Quality control ------------------------------------
+
+cat("\n=== Edge-length quality control ===\n")
+
+for (nm in metric_names) {
+  cat("\n", nm, ":\n", sep = "")
+  print(summary(all_results[[nm]]))
+}
+
+cat(
+  "Buffers without valid cells:",
+  sum(all_results$edge_no_data), "\n"
+)
+
+tol <- 1e-6
+
+bad <- with(all_results,
+  !is.na(edge_total_m) & (
+    edge_forest_m > edge_total_m + tol |
+    edge_developed_m > edge_total_m + tol |
+    edge_forest_developed_m > edge_forest_m + tol |
+    edge_forest_developed_m > edge_developed_m + tol
+  )
+)
+
+if (any(bad)) {
+  stop("Edge metric consistency check failed.")
+}
+
+# Check that lengths correspond to full pixel edges.
+
+if (abs(xres - yres) < 1e-6) {
+
+  n_edges <- all_results$edge_total_m / xres
+
+  bad_grid <- !is.na(n_edges) &
+    abs(n_edges - round(n_edges)) > 1e-6
+
+  if (any(bad_grid)) {
+    stop("Unexpected noninteger edge count.")
+  }
+}
+
+# ---- 8. Export CSV and GeoPackage --------------------------
+
+write.csv(
+  all_results,
+  output_csv,
+  row.names = FALSE,
+  na = ""
+)
+
+cat("CSV saved:", output_csv, "\n")
+
+buf_out <- buf
+buf_out$source_fid <- NULL
+buf_out$buffer_fid <- all_results$fid
+
+for (nm in names(edge_df)) {
+  buf_out[[nm]] <- edge_df[[nm]]
+}
+
+buf_out$edge_no_data <- as.integer(
+  all_results$edge_no_data
+)
+
+sf::st_write(
+  buf_out,
+  output_gpkg,
+  layer = "modis_umd_edge_buffers",
+  delete_dsn = TRUE,
+  quiet = TRUE
+)
+
+cat("GeoPackage saved:", output_gpkg, "\n")
+cat("\nMODIS edge calculation completed successfully.\n")
+```
+
+SLRUM JOB
+```{js eval=F}
+#!/bin/bash
+#SBATCH --job-name=modis_edge
+#SBATCH --partition=main
+#SBATCH --cpus-per-task=10
+#SBATCH --mem=180G
+#SBATCH --time=02:00:00
+#SBATCH --output=/RC/group/RC_Walters_Avian/urbanmetrics/logs/modis_edge_%j.out
+#SBATCH --error=/RC/group/RC_Walters_Avian/urbanmetrics/logs/modis_edge_%j.err
+
+set -euo pipefail
+
+BASE=/RC/group/RC_Walters_Avian/urbanmetrics
+
+module purge
+module load container_env/0.1
+module load R/4.5.1
+
+export R_LIBS_USER="$BASE/R_library/4.4"
+export OMP_NUM_THREADS="$SLURM_CPUS_PER_TASK"
+
+crun.R Rscript "$BASE/scripts/modis/modis_edge_2019.R"
+```
+## NLCD - calculate edge lengths
+```{js eval=F}
+#!/usr/bin/env Rscript
+# ============================================================
+# NLCD EDGE-LENGTH METRICS - URBANMETRICS (updated)
+#
+# Inputs:
+#   data/gis/virginia_nlcd.tif (EPSG:4326)
+#   data/gis/sampleID_buffers.gpkg (sampleid_buffers; EPSG:32618)
+#
+# Outputs:
+#   data/gis/virginia_nlcd_studyarea_32618_30m.tif (cached)
+#   results/nlcd_edge_metrics.csv
+#   results/nlcd_edge_buffers.gpkg
+#
+# Four-neighbor (rook) boundaries between different valid NLCD
+# raster cells whose centers are inside each buffer. Each shared
+# edge is counted once; buffer circumference and NoData excluded.
+# Distances are in projected metres; density = metres / valid ha.
+# ============================================================
+
+BASE <- "/RC/group/RC_Walters_Avian/urbanmetrics"
+.libPaths(c(file.path(BASE, "R_library/4.4"), .libPaths()))
+suppressPackageStartupMessages({
+  library(sf)
+  library(terra)
+  library(exactextractr)
+})
+
+gis_dir <- file.path(BASE, "data/gis")
+out_dir <- file.path(BASE, "results")
+dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+
+buffer_file <- file.path(gis_dir, "sampleID_buffers.gpkg")
+raster_file <- file.path(gis_dir, "virginia_nlcd.tif")
+projected_file <- file.path(gis_dir, "virginia_nlcd_studyarea_32618_30m.tif")
+output_csv <- file.path(out_dir, "nlcd_edge_metrics.csv")
+output_gpkg <- file.path(out_dir, "nlcd_edge_buffers.gpkg")
+
+# Recreate projected raster if the source/buffers change or if
+# you want to change the projection/resolution.
+rebuild_projected_raster <- FALSE
+
+cat("\n=== Reading input data ===\n")
+buf <- sf::st_read(buffer_file, layer = "sampleid_buffers",
+                   fid_column_name = "source_fid", quiet = TRUE)
+nlcd_source <- terra::rast(raster_file)
+
+cat("Number of buffers:", nrow(buf), "\n")
+cat("Buffer CRS:", sf::st_crs(buf)$epsg, "\n")
+cat("Original raster CRS:", terra::crs(nlcd_source, describe = TRUE)$code, "\n")
+cat("Original raster resolution:", paste(terra::res(nlcd_source), collapse = " x "), "\n")
+cat("Raster layers:", terra::nlyr(nlcd_source), "\n")
+
+stopifnot(
+  nrow(buf) == 2000,
+  terra::nlyr(nlcd_source) == 1,
+  all(c("source_fid", "id", "sampleID") %in% names(buf)),
+  !anyNA(buf$source_fid),
+  !anyDuplicated(buf$source_fid),
+  !is.na(sf::st_crs(buf)),
+  !any(sf::st_is_empty(buf)),
+  all(sf::st_is_valid(buf))
+)
+if (!nzchar(terra::crs(nlcd_source))) stop("Source NLCD raster has no CRS.")
+if (any(!is.finite(terra::res(nlcd_source))) ||
+    any(terra::res(nlcd_source) <= 0)) stop("Invalid source resolution.")
+
+# ---- 2. Prepare projected, study-area-only NLCD raster ----
+# Buffers use EPSG:32618. Nearest-neighbor preserves NLCD codes.
+target_crs <- "EPSG:32618"
+target_resolution_m <- 30
+
+if (rebuild_projected_raster && file.exists(projected_file)) {
+  unlink(projected_file)
+}
+
+if (!file.exists(projected_file)) {
+  cat("\n=== Cropping source to study extent and projecting ===\n")
+  # Bounding rectangle around all buffers in metric coordinates.
+  # Additional 1000 m ensures the source crop contains all target cells.
+  buf_metric <- sf::st_transform(buf, target_crs)
+  bb <- sf::st_bbox(buf_metric)
+  pad <- 1000
+  rectangle <- sf::st_as_sfc(sf::st_bbox(c(
+    xmin = unname(bb["xmin"]) - pad,
+    ymin = unname(bb["ymin"]) - pad,
+    xmax = unname(bb["xmax"]) + pad,
+    ymax = unname(bb["ymax"]) + pad
+  ), crs = sf::st_crs(buf_metric)))
+  # Transform the rectangle's boundary, not just opposite corners.
+  rectangle_src <- sf::st_transform(sf::st_segmentize(rectangle, dfMaxLength = 1000),
+                                    sf::st_crs(terra::crs(nlcd_source)))
+  source_roi <- terra::crop(nlcd_source, terra::vect(rectangle_src), snap = "out")
+  cat("Source crop rows/cols:", terra::nrow(source_roi), terra::ncol(source_roi), "\n")
+  terra::project(source_roi, target_crs, method = "near",
+                 res = target_resolution_m, filename = projected_file,
+                 overwrite = TRUE,
+                 wopt = list(gdal = c("COMPRESS=LZW", "TILED=YES")))
+  cat("Saved projected raster:", projected_file, "\n")
+} else {
+  cat("\nUsing cached projected raster:", projected_file, "\n")
+}
+
+nlcd <- terra::rast(projected_file)
+if (!terra::same.crs(nlcd, target_crs)) {
+  stop("Cached projected raster has unexpected CRS; set rebuild_projected_raster <- TRUE.")
+}
+if (any(abs(terra::res(nlcd) - target_resolution_m) > 1e-6)) {
+  stop("Cached raster resolution is not 30 m; rebuild the projected raster.")
+}
+
+raster_crs <- sf::st_crs(terra::crs(nlcd))
+if (is.na(raster_crs) || isTRUE(sf::st_is_longlat(raster_crs)) ||
+    !tolower(raster_crs$units_gdal) %in% c("metre", "meter", "metres", "meters")) {
+  stop("Projected NLCD raster must use metres.")
+}
+xres <- terra::res(nlcd)[1]
+yres <- terra::res(nlcd)[2]
+cat("Projected raster CRS:", raster_crs$epsg, "\n")
+cat("Projected raster resolution:", xres, "x", yres, "m\n")
+
+# ---- 3. Match buffer coordinate system ---------------------
+if (sf::st_crs(buf) != raster_crs) {
+  cat("Transforming buffers to projected raster CRS...\n")
+  buf <- sf::st_transform(buf, raster_crs)
+}
+buf$buffer_area_km2 <- as.numeric(sf::st_area(buf)) / 1e6
+expected_area <- pi * 2.5^2
+cat("\n=== Buffer area summary (km2) ===\n")
+print(summary(buf$buffer_area_km2))
+cat("Buffers >5% different from a 2.5 km circle:",
+    sum(abs(buf$buffer_area_km2 / expected_area - 1) > 0.05), "\n")
+
+# ---- 4. Recalculate fractionally covered valid NLCD area ---
+# Old nlcd_all_classes.csv was computed on the EPSG:4326 grid.
+# Do NOT reuse its valid_area_km2 for the newly projected grid.
+cat("\n=== Exact valid area on projected raster ===\n")
+valid_area_km2 <- exactextractr::exact_extract(
+  nlcd, buf,
+  fun = function(values, coverage_area) {
+    good <- !is.na(values) & is.finite(values) & values != 0 &
+      is.finite(coverage_area) & coverage_area > 0
+    sum(coverage_area[good]) / 1e6
+  },
+  coverage_area = TRUE,
+  progress = TRUE
+)
+valid_area_km2 <- as.numeric(valid_area_km2)
+if (length(valid_area_km2) != nrow(buf) ||
+    anyNA(valid_area_km2) || any(valid_area_km2 < 0)) {
+  stop("Invalid exact NLCD area results.")
+}
+
+# ---- 5. NLCD definitions -----------------------------------
+forest_classes <- c(41, 42, 43)
+developed_classes <- c(21, 22, 23, 24)
+metric_names <- c("edge_total_m", "edge_forest_m", "edge_developed_m",
+                  "edge_forest_developed_m", "edge_grid_valid_cells")
+
+# ---- 6. Count rook-adjacent raster boundaries --------------
+calculate_edge_metrics <- function(r, xres, yres) {
+  m <- as.matrix(r, wide = TRUE)
+  valid <- !is.na(m) & is.finite(m) & m != 0
+  n_valid <- sum(valid)
+  result <- setNames(rep(NA_real_, length(metric_names)), metric_names)
+  result["edge_grid_valid_cells"] <- n_valid
+  if (n_valid == 0) return(result)
+
+  # Use comparisons (|) rather than '%in%' directly: '%in%'
+  # drops the matrix dimensions, which breaks raster indexing.
+  forest <- matrix(m %in% forest_classes, nrow = nrow(m), ncol = ncol(m))
+  developed <- matrix(m %in% developed_classes, nrow = nrow(m), ncol = ncol(m))
+  counts <- c(total = 0, forest = 0, developed = 0, forest_developed = 0)
+
+  accumulate <- function(a, b, va, vb, fa, fb, da, db, length_m) {
+    pair_ok <- va & vb
+    c(
+      total = sum(pair_ok & (a != b)) * length_m,
+      forest = sum(pair_ok & (fa != fb)) * length_m,
+      developed = sum(pair_ok & (da != db)) * length_m,
+      forest_developed = sum(pair_ok & ((fa & db) | (da & fb))) * length_m
+    )
+  }
+
+  nr <- nrow(m)
+  nc <- ncol(m)
+  if (nc >= 2) {
+    i <- seq_len(nc - 1)
+    j <- i + 1
+    counts <- counts + accumulate(
+      m[, i, drop = FALSE], m[, j, drop = FALSE],
+      valid[, i, drop = FALSE], valid[, j, drop = FALSE],
+      forest[, i, drop = FALSE], forest[, j, drop = FALSE],
+      developed[, i, drop = FALSE], developed[, j, drop = FALSE], yres)
+  }
+  if (nr >= 2) {
+    i <- seq_len(nr - 1)
+    j <- i + 1
+    counts <- counts + accumulate(
+      m[i, , drop = FALSE], m[j, , drop = FALSE],
+      valid[i, , drop = FALSE], valid[j, , drop = FALSE],
+      forest[i, , drop = FALSE], forest[j, , drop = FALSE],
+      developed[i, , drop = FALSE], developed[j, , drop = FALSE], xres)
+  }
+
+  result[c("edge_total_m", "edge_forest_m", "edge_developed_m",
+           "edge_forest_developed_m")] <- unname(counts)
+  result
+}
+
+# ---- 7. Process 2,000 buffers ------------------------------
+cat("\n=== Calculating NLCD edge lengths ===\n")
+edge_matrix <- matrix(NA_real_, nrow = nrow(buf),
+                      ncol = length(metric_names),
+                      dimnames = list(NULL, metric_names))
+for (i in seq_len(nrow(buf))) {
+  polygon <- terra::vect(buf[i, ])
+  # If a buffer is entirely outside the cached raster, record NoData.
+  cropped <- tryCatch(
+    terra::crop(nlcd, polygon, snap = "out", mask = TRUE, touches = FALSE),
+    error = function(e) {
+      warning(sprintf("fid %s: %s", buf$source_fid[i], conditionMessage(e)))
+      NULL
+    }
+  )
+  if (is.null(cropped)) {
+    metrics <- setNames(rep(NA_real_, length(metric_names)), metric_names)
+    metrics["edge_grid_valid_cells"] <- 0
+  } else {
+    metrics <- calculate_edge_metrics(cropped, xres, yres)
+  }
+  edge_matrix[i, ] <- metrics[metric_names]
+  if (i %% 50 == 0 || i == nrow(buf)) {
+    cat("Processed", i, "of", nrow(buf), "buffers\n")
+    flush.console()
+  }
+}
+edge_df <- as.data.frame(edge_matrix)
+
+# ---- 8. Densities from projected-raster valid area ---------
+valid_area_ha <- valid_area_km2 * 100
+for (nm in c("edge_total", "edge_forest", "edge_developed",
+             "edge_forest_developed")) {
+  density_nm <- if (nm == "edge_total") "edge_density_m_ha" else
+    paste0(nm, "_density_m_ha")
+  edge_df[[density_nm]] <- ifelse(valid_area_ha > 0,
+                                  edge_df[[paste0(nm, "_m")]] / valid_area_ha,
+                                  NA_real_)
+}
+
+# ---- 9. Assemble results and QC ----------------------------
+ids <- sf::st_drop_geometry(buf)[,
+  c("source_fid", "id", "sampleID", "buffer_area_km2"), drop = FALSE]
+names(ids)[names(ids) == "source_fid"] <- "fid"
+all_results <- cbind(ids, valid_area_km2 = valid_area_km2, edge_df)
+all_results$valid_coverage_pct <- 100 * all_results$valid_area_km2 /
+  all_results$buffer_area_km2
+all_results$edge_no_data <- is.na(all_results$edge_total_m)
+stopifnot(nrow(all_results) == 2000,
+          !anyDuplicated(all_results$fid),
+          identical(as.character(all_results$fid), as.character(buf$source_fid)))
+
+cat("\n=== Edge-length quality control ===\n")
+for (nm in c("edge_total_m", "edge_forest_m", "edge_developed_m",
+             "edge_forest_developed_m", "edge_density_m_ha",
+             "valid_coverage_pct")) {
+  cat("\n", nm, ":\n", sep = "")
+  print(summary(all_results[[nm]]))
+}
+cat("Buffers without valid grid cells:", sum(all_results$edge_no_data), "\n")
+cat("Buffers with <95% valid coverage:",
+    sum(all_results$valid_coverage_pct < 95, na.rm = TRUE), "\n")
+if (any(all_results$valid_coverage_pct > 101, na.rm = TRUE)) {
+  warning("Some valid areas exceed buffer area by >1%.")
+}
+tol <- 1e-8
+bad <- with(all_results,
+  !is.na(edge_total_m) & (
+    edge_forest_m > edge_total_m + tol |
+    edge_developed_m > edge_total_m + tol |
+    edge_forest_developed_m > edge_forest_m + tol |
+    edge_forest_developed_m > edge_developed_m + tol
+  ))
+if (any(bad)) stop("Edge metric consistency check failed.")
+if (abs(xres - yres) < 1e-8) {
+  n_edges <- all_results$edge_total_m / xres
+  bad_grid <- !is.na(n_edges) & abs(n_edges - round(n_edges)) > 1e-6
+  if (any(bad_grid)) stop("Unexpected noninteger edge count.")
+}
+
+# ---- 10. Write CSV and GPKG -------------------------------
+write.csv(all_results, output_csv, row.names = FALSE, na = "")
+cat("CSV saved:", output_csv, "\n")
+
+buf_out <- buf
+buf_out$source_fid <- NULL
+buf_out$buffer_fid <- all_results$fid
+for (nm in names(edge_df)) buf_out[[nm]] <- edge_df[[nm]]
+buf_out$valid_area_km2 <- all_results$valid_area_km2
+buf_out$valid_coverage_pct <- all_results$valid_coverage_pct
+buf_out$edge_no_data <- as.integer(all_results$edge_no_data)
+sf::st_write(buf_out, output_gpkg, layer = "nlcd_edge_buffers",
+             delete_dsn = TRUE, quiet = TRUE)
+cat("GeoPackage saved:", output_gpkg, "\n")
+cat("\nNLCD edge calculation completed successfully.\n")
+```
